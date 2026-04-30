@@ -8,6 +8,7 @@ and other external integrations.
 from langchain_core.tools.base import BaseTool
 
 from .ask_human import ask_human
+from .code_executor import execute_code
 from .duckduckgo_search import duckduckgo_search_tool
 
-tools: list[BaseTool] = [duckduckgo_search_tool, ask_human]
+tools: list[BaseTool] = [duckduckgo_search_tool, ask_human, execute_code]

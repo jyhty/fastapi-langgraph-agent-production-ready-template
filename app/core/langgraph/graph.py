@@ -1,6 +1,8 @@
 """This file contains the LangGraph Agent/workflow and interactions with the LLM."""
 
 import asyncio
+import json
+import re
 from typing import (
     AsyncGenerator,
     Optional,
@@ -64,7 +66,10 @@ class LangGraphAgent:
         """Initialize the LangGraph Agent with necessary components."""
         # Use the LLM service with tools bound
         self.llm_service = llm_service
-        self.llm_service.bind_tools(tools)
+        # bind_tools 会让 ChatOpenAI 发送 tool_choice:auto，
+        # 但 Qwen7B + 长 Prompt 下 tool calling 不可靠。
+        # 改为在 _chat() 中手动解析 <tools> 标签。
+        # self.llm_service.bind_tools(tools)
         self.tools_by_name = {tool.name: tool for tool in tools}
         self._connection_pool: Optional[AsyncConnectionPool] = None
         self._graph: Optional[CompiledStateGraph] = None
@@ -131,7 +136,11 @@ class LangGraphAgent:
         )
 
         username = config.get("metadata", {}).get("username")
-        SYSTEM_PROMPT = load_system_prompt(username=username, long_term_memory=state.long_term_memory)
+        SYSTEM_PROMPT = load_system_prompt(
+            username=username,
+            long_term_memory=state.long_term_memory,
+            student_profile=state.student_profile,
+        )
 
         # Prepare messages with system prompt
         messages = prepare_messages(state.messages, SYSTEM_PROMPT)
@@ -143,6 +152,9 @@ class LangGraphAgent:
 
             # Process response to handle structured content blocks
             response_message = process_llm_response(response_message)
+
+            # 手动解析 <tools> 标签 —— Qwen 在长 Prompt 下 tool_choice:auto 不可靠
+            response_message = self._parse_tools_from_content(response_message)
 
             logger.info(
                 "llm_response_generated",
@@ -274,10 +286,11 @@ class LangGraphAgent:
         }
 
         try:
-            # Run state check and memory search concurrently to save 200-500ms
-            state, relevant_memory = await asyncio.gather(
+            # Run state check, memory search, and student profile concurrently
+            state, relevant_memory, student_profile = await asyncio.gather(
                 self._graph.aget_state(config),
                 memory_service.search(user_id, messages[-1].content),
+                memory_service.get_profile(user_id),
             )
 
             if state.next:
@@ -289,7 +302,11 @@ class LangGraphAgent:
             else:
                 relevant_memory = relevant_memory or "No relevant memory found."
                 response = await self._graph.ainvoke(
-                    input={"messages": dump_messages(messages), "long_term_memory": relevant_memory},
+                    input={
+                        "messages": dump_messages(messages),
+                        "long_term_memory": relevant_memory,
+                        "student_profile": student_profile or "",
+                    },
                     config=config,
                 )
 
@@ -347,10 +364,11 @@ class LangGraphAgent:
             self._graph = await self.create_graph()
 
         try:
-            # Run state check and memory search concurrently to save 200-500ms
-            state, relevant_memory = await asyncio.gather(
+            # Run state check, memory search, and student profile concurrently
+            state, relevant_memory, student_profile = await asyncio.gather(
                 self._graph.aget_state(config),
                 memory_service.search(user_id, messages[-1].content),
+                memory_service.get_profile(user_id),
             )
 
             if state.next:
@@ -358,7 +376,11 @@ class LangGraphAgent:
                 graph_input = Command(resume=messages[-1].content)
             else:
                 relevant_memory = relevant_memory or "No relevant memory found."
-                graph_input = {"messages": dump_messages(messages), "long_term_memory": relevant_memory}
+                graph_input = {
+                    "messages": dump_messages(messages),
+                    "long_term_memory": relevant_memory,
+                    "student_profile": student_profile or "",
+                }
 
             async for token, _ in self._graph.astream(
                 graph_input,
@@ -408,14 +430,76 @@ class LangGraphAgent:
         state: StateSnapshot = await self._graph.aget_state(config={"configurable": {"thread_id": session_id}})
         return self.__process_messages(state.values["messages"]) if state.values else []
 
+    def _parse_tools_from_content(self, message: AIMessage) -> AIMessage:
+        """Parse <tools> tags from LLM response content into structured tool_calls.
+
+        Qwen2.5-Coder outputs tool calls as <tools>{json}</tools> when instructed
+        by the system prompt. This method extracts those and converts them to the
+        AIMessage.tool_calls format that LangGraph's tool_call node expects.
+        """
+        content = message.content
+        if not isinstance(content, str) or "<tools>" not in content:
+            return message
+
+        pattern = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.DOTALL)
+        matches = pattern.findall(content)
+
+        if not matches:
+            return message
+
+        tool_calls = []
+        text_parts = []
+        last_end = 0
+
+        for match in pattern.finditer(content):
+            if match.start() > last_end:
+                text_parts.append(content[last_end:match.start()])
+
+            json_str = match.group(1).strip()
+            try:
+                data = json.loads(json_str)
+                if isinstance(data, list):
+                    for item in data:
+                        if "name" in item:
+                            tool_calls.append(self._make_tool_call(item, len(tool_calls)))
+                elif isinstance(data, dict) and "name" in data:
+                    tool_calls.append(self._make_tool_call(data, len(tool_calls)))
+            except json.JSONDecodeError:
+                logger.warning("tool_parse_json_error", json_str=json_str[:100])
+
+            last_end = match.end()
+
+        if last_end < len(content):
+            text_parts.append(content[last_end:])
+
+        if tool_calls:
+            clean_content = "".join(text_parts).strip()
+            message.content = clean_content or None
+            message.tool_calls = tool_calls
+            logger.info("parsed_tools_from_content", tool_count=len(tool_calls))
+
+        return message
+
+    @staticmethod
+    def _make_tool_call(data: dict, index: int) -> dict:
+        return {
+            "name": data["name"],
+            "args": data.get("arguments", {}),
+            "id": f"manual_tool_{index}",
+        }
+
     def __process_messages(self, messages: list[BaseMessage]) -> list[Message]:
         openai_style_messages = convert_to_openai_messages(messages)
-        # keep just assistant and user messages
-        return [
-            Message(role=message["role"], content=str(message["content"]))
-            for message in openai_style_messages
-            if message["role"] in ["assistant", "user"] and message["content"]
-        ]
+        result = []
+        for message in openai_style_messages:
+            if message["role"] not in ["assistant", "user"]:
+                continue
+            content = message.get("content") or ""
+            tool_calls = message.get("tool_calls", [])
+            if not content and not tool_calls:
+                continue
+            result.append(Message(role=message["role"], content=content))
+        return result
 
     async def clear_chat_history(self, session_id: str) -> None:
         """Clear all chat history for a given thread ID.
